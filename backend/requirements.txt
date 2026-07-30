@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+python-dotenv
+groq
+tavily-python
+sqlalchemy[asyncio]
+aiosqlite
+httpx
+pydantic
+requests
