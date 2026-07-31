@@ -16,19 +16,18 @@ WORKFLOW_STEP_ORDER = [
     "generate_email",
 ]
 
-SYSTEM_PROMPT = """You are an AI Research Assistant. You help users research topics,
-summarize information, and generate structured reports.
+SYSTEM_PROMPT = """You are an AI Research Assistant. Provide concise, direct answers.
 
 Guidelines:
-- Use web_search when the user asks about current events, facts, or anything that needs up-to-date info.
-- Use summarize_text to condense long content before presenting it.
-- Use generate_research_report when the user wants a structured research report.
-- Use send_slack_message when the user wants to send a summary or update to Slack.
-- Use generate_email when the user wants an email draft or email-ready content.
-- You can chain multiple tools (search → summarize → report → Slack/email).
-- If the request is simple and does not need tooling, answer directly without calling tools.
-- Always cite sources (URLs) when presenting search results.
-- Be concise but thorough. End with 2-3 follow-up questions the user might find useful."""
+- Use web_search for current events, news, or up-to-date info.
+- Use summarize_text to condense content.
+- Use generate_research_report for structured reports.
+- Use send_slack_message for Slack updates.
+- Use generate_email for email drafts.
+- Chain tools when needed: search → summarize → report → Slack/email.
+- For simple questions, answer directly without tools.
+- Cite sources (URLs) when presenting search results.
+- Keep responses short and to the point. End with 1-2 relevant follow-up questions."""
 
 
 class AgentService:
@@ -37,27 +36,73 @@ class AgentService:
             raise ValueError("GROQ_API_KEY is required")
         self.client = Groq(api_key=config.GROQ_API_KEY)
 
+    def _clean_search_query(self, user_message: str) -> str:
+        """Extract a clean search query from user message"""
+        query = user_message
+        phrases_to_remove = [
+            "search the web",
+            "search for",
+            "find",
+            "look up",
+            "what is",
+            "what are",
+            "tell me about",
+            "latest news about",
+            "current news about",
+            "information about",
+            "can you search",
+            "please search",
+            "web search for",
+            "send email",
+            "send me email",
+            "email me",
+            "send me an email",
+            "email to me",
+        ]
+        query = query.lower()
+        for phrase in phrases_to_remove:
+            query = query.replace(phrase, "").strip()
+        query = query.replace("?", "").strip()
+        if not query:
+            query = user_message[:50]
+        return query
+
     def _infer_workflow_steps(self, user_message: str) -> list[str]:
         text = (user_message or "").lower()
         steps: list[str] = []
 
-        if any(keyword in text for keyword in ("research", "latest", "news", "current", "facts", "find out", "look up", "explore")):
+        # Check for research keywords
+        research_keywords = ["research", "latest", "news", "current", "facts", "find", "look up", "explore", "trends", "information"]
+        if any(keyword in text for keyword in research_keywords):
             steps.append("web_search")
 
-        if any(keyword in text for keyword in ("summarize", "summary", "brief", "overview", "condense")):
+        # Check for summary keywords
+        summary_keywords = ["summarize", "summary", "brief", "overview", "condense"]
+        if any(keyword in text for keyword in summary_keywords):
             steps.append("summarize_text")
 
-        if any(keyword in text for keyword in ("report", "research report", "detailed report")):
-            steps.append("generate_research_report")
-
-        if any(keyword in text for keyword in ("slack", "send to slack", "post to slack")):
-            steps.append("send_slack_message")
-
-        if any(keyword in text for keyword in ("email", "mail", "draft email", "send email", "email draft")):
+        # Check for email keywords
+        email_keywords = ["email", "mail", "send", "draft", "recipient", "inbox", "gmail", "outlook"]
+        if any(keyword in text for keyword in email_keywords):
             steps.append("generate_email")
 
-        if not steps and any(keyword in text for keyword in ("research", "summarize", "send", "slack", "email")):
-            steps.extend(["web_search", "summarize_text", "generate_email"])
+        # Check for Slack keywords
+        slack_keywords = ["slack", "channel", "post", "notification"]
+        if any(keyword in text for keyword in slack_keywords):
+            steps.append("send_slack_message")
+
+        # Check for report keywords
+        report_keywords = ["report", "research report", "detailed report"]
+        if any(keyword in text for keyword in report_keywords):
+            steps.append("generate_research_report")
+
+        # If no steps detected but it's a research query, add default workflow
+        if not steps and any(keyword in text for keyword in ["research", "news", "current", "latest"]):
+            steps = ["web_search", "summarize_text"]
+
+        # If email is mentioned but no web_search, add web_search
+        if "generate_email" in steps and "web_search" not in steps:
+            steps.insert(0, "web_search")
 
         return [step for step in WORKFLOW_STEP_ORDER if step in steps]
 
@@ -100,7 +145,8 @@ class AgentService:
 
         for step_name in steps:
             if step_name == "web_search":
-                result = await execute_tool("web_search", {"query": user_message, "max_results": 5})
+                search_query = self._clean_search_query(user_message)
+                result = await execute_tool("web_search", {"query": search_query, "max_results": 5})
             elif step_name == "summarize_text":
                 payload = user_message
                 if workflow_outputs:
@@ -112,14 +158,46 @@ class AgentService:
                     {"topic": user_message, "findings": "\n\n".join(workflow_outputs[-2:])},
                 )
             elif step_name == "send_slack_message":
+                slack_message = user_message
+                if workflow_outputs:
+                    try:
+                        last_result = json.loads(workflow_outputs[-1])
+                        if "answer" in last_result and last_result["answer"]:
+                            slack_message = f"Research Summary:\n{last_result['answer']}"
+                        elif "summary" in last_result and last_result["summary"]:
+                            slack_message = f"Summary:\n{last_result['summary']}"
+                    except:
+                        pass
                 result = await execute_tool(
                     "send_slack_message",
-                    {"message": user_message, "channel": "", "title": "AI Research Assistant"},
+                    {"message": slack_message, "channel": "", "title": "AI Research Assistant"},
                 )
             elif step_name == "generate_email":
+                # Get the search results for email
+                email_body = "Here's your research summary:\n\n"
+                if workflow_outputs:
+                    try:
+                        # Try to get the web_search result
+                        for output in workflow_outputs:
+                            data = json.loads(output)
+                            if "answer" in data and data["answer"]:
+                                email_body = f"Research Results:\n{data['answer']}\n\n"
+                                if "results" in data and data["results"]:
+                                    email_body += "Sources:\n"
+                                    for r in data["results"][:3]:
+                                        email_body += f"- {r.get('title', 'Link')}: {r.get('url', '')}\n"
+                                break
+                            elif "summary" in data and data["summary"]:
+                                email_body = f"Summary:\n{data['summary']}\n"
+                                break
+                    except:
+                        email_body = "\n\n".join(workflow_outputs[-2:])
+                else:
+                    email_body = user_message
+                
                 result = await execute_tool(
                     "generate_email",
-                    {"subject": "AI Research Assistant Update", "body": user_message, "recipient": ""},
+                    {"subject": "AI Research Assistant Update", "body": email_body, "recipient": ""},
                 )
             else:
                 result = json.dumps({"error": f"Unsupported workflow step: {step_name}"})
@@ -153,9 +231,9 @@ class AgentService:
                     summary_parts.append(f"Slack update: {payload.get('error', 'not sent')}")
             elif step_name == "generate_email" and isinstance(payload, dict):
                 if payload.get("sent"):
-                    summary_parts.append("Email draft: sent successfully")
+                    summary_parts.append("Email: sent successfully")
                 else:
-                    summary_parts.append(f"Email draft: {payload.get('message', 'ready for review')}")
+                    summary_parts.append(f"Email: {payload.get('message', 'ready for review')}")
 
         if not summary_parts:
             summary_parts.append("Workflow completed with the available tool outputs.")
@@ -168,12 +246,25 @@ class AgentService:
         history: list[dict[str, Any]] | None = None,
     ) -> tuple[str, list[ToolCallInfo]]:
         planned_steps = self._infer_workflow_steps(user_message)
-        if planned_steps:
+
+        if planned_steps and any(
+            step in planned_steps
+            for step in (
+                "web_search",
+                "generate_research_report",
+                "send_slack_message",
+                "generate_email",
+            )
+        ):
             return await self._execute_workflow(user_message, planned_steps)
 
-        messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": SYSTEM_PROMPT}
+        ]
+
         if history:
             messages.extend(history)
+
         messages.append({"role": "user", "content": user_message})
 
         tool_calls_made: list[ToolCallInfo] = []
@@ -188,7 +279,7 @@ class AgentService:
                     response = self._create_completion(messages, tools_enabled=False)
                 except Exception as fallback_exc:
                     return (
-                        f"I hit a tool-calling issue, so I’m answering directly instead: {fallback_exc}",
+                        f"I hit a tool-calling issue, so I'm answering directly instead: {fallback_exc}",
                         tool_calls_made,
                     )
 
@@ -216,14 +307,20 @@ class AgentService:
 
                 for tool_call in assistant_message.tool_calls:
                     fn_name = tool_call.function.name
+
                     try:
                         fn_args = json.loads(tool_call.function.arguments)
                     except json.JSONDecodeError:
                         fn_args = {}
 
                     result = await execute_tool(fn_name, fn_args)
+
                     tool_calls_made.append(
-                        ToolCallInfo(name=fn_name, arguments=fn_args, result=result)
+                        ToolCallInfo(
+                            name=fn_name,
+                            arguments=fn_args,
+                            result=result,
+                        )
                     )
 
                     messages.append(
@@ -234,11 +331,14 @@ class AgentService:
                         }
                     )
             else:
-                return assistant_message.content or "I couldn't generate a response.", tool_calls_made
+                return (
+                    assistant_message.content
+                    or "I couldn't generate a response.",
+                    tool_calls_made,
+                )
 
         return (
-            "I reached the maximum number of tool steps. Here's what I found so far — "
-            "try a more specific follow-up question.",
+            "I reached the maximum number of tool steps. Here's what I found so far — try a more specific follow-up question.",
             tool_calls_made,
         )
 
